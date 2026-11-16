@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>変身プロトタイプ v0.2.3</title>
+<title>変身プロトタイプ v0.3</title>
 <!--
   変身プロトタイプ v0.2（スマホ・3人称・ミラー型）
   ① 構え：片腕を斜め上にまっすぐ伸ばす
@@ -38,17 +38,20 @@
 <div id="hud"></div>
 <div id="guide"></div>
 <div id="bar">
+  <button id="btnMode">きっかけ: A</button>
   <button id="btnVoice">声の代わりにタップ</button>
   <button id="btnSkel">骨格表示</button>
   <button id="btnCam">カメラ切替</button>
   <button id="btnLog">ログ保存</button>
 </div>
 <div id="start">
-  <h1>変身プロトタイプ v0.2.3</h1>
+  <h1>変身プロトタイプ v0.3</h1>
   <p>スマホを立てて置き、腰まで映るように2〜3m離れて立ってね。<br>
      ① 片腕を斜め上にまっすぐ伸ばして「構え」<br>
      ②「変身！」と叫ぶ<br>
-     ③ 両手を腰の横（ベルトの横）に持ってくる</p>
+     ③ 両手を腰の横（ベルトの横）に持ってくる<br>
+     ベルトを使うときは、画面下の「きっかけ」でBかCに切り替えてね<br>
+     （ベルトがなくても、キーボードの「H」で試せます）</p>
   <button id="btnStart">はじめる（カメラとマイクを使います）</button>
   <p id="loadMsg"></p>
 </div>
@@ -56,7 +59,7 @@
 <script type="module">
 import { PoseLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
 
-const VERSION = "v0.2.3";
+const VERSION = "v0.3";
 
 // ===== 調整用パラメータ（実験しながらここを変える） =====
 const CFG = {
@@ -74,9 +77,19 @@ const CFG = {
   BELT_SIDE: 0.8,          // 決め：両手の位置が、腰の左右の端から「肩幅×0.8」以内
   KEYWORDS: ["変身", "へんしん", "ヘンシン", "返信", "変心"], // 音声認識が同じ読みの別の漢字にすることがあるため
   MAX_ALTERNATIVES: 5,     // 音声認識の候補をいくつまで受け取るか（1番目が「返信」でも2番目以降に「変身」があれば通る）
+  BELT_KEY: "KeyH",        // ベルトが送ってくるキー（Hキー）。PCのキーボードのHでも同じように試せる
   COLOR_A: [255, 200, 70],  // ゴールド
   COLOR_B: [255, 255, 255], // 白
 };
+
+// ===== 変身のきっかけ（研究で比べる3つの条件） =====
+const MODES = {
+  A: "ポーズ＋声",        // 構え →「変身！」＋決めポーズ
+  B: "ベルトのみ",        // ベルトのボタンを押すだけ
+  C: "構え＋ベルト",      // 構え → ベルトのボタン
+};
+let mode = "A";
+try { const m = localStorage.getItem("henshinMode"); if (MODES[m]) mode = m; } catch (_) {}
 
 // ===== DOM =====
 const video = document.getElementById("video");
@@ -94,10 +107,11 @@ let G = null, B = null, burst = false;
 let lastTranscript = "", lastAlts = [], voiceSupported = false, rec = null, actx = null;
 let particles = [], ringAt = -1, ringCenter = null, lastFrame = performance.now();
 let fps = 0, fpsCount = 0, fpsAt = performance.now();
+let started = false, lastBtnAt = -1e9, btnCount = 0;
 const logs = [];
 
 function log(type, detail = "") {
-  logs.push({ time: new Date().toISOString(), ms: Math.round(performance.now()), type, detail, state });
+  logs.push({ time: new Date().toISOString(), ms: Math.round(performance.now()), type, detail, state, mode });
 }
 function setState(s) { state = s; stateAt = performance.now(); log("state", s); }
 
@@ -170,7 +184,7 @@ function update(now) {
   } else if (state === "READY") {
     if (B && B.ok) { if (!lastBeltAt) log("belt"); lastBeltAt = now; }
     const voiceOk = lastVoiceAt > readyAt - 1500; // 構えの直前〜構えのあとに叫んだ声を有効にする（一度聞き取れば有効のまま）
-    if (voiceOk && lastBeltAt) trigger(now);       // 声と決めポーズの両方がそろったら発動（順番はどちらが先でもよい）
+    if (mode === "A" && voiceOk && lastBeltAt) trigger(now); // 声と決めポーズの両方がそろったら発動（順番はどちらが先でもよい）
     else if (now - stateAt > CFG.READY_TIMEOUT_MS) { log("timeout"); guardSince = 0; setState("IDLE"); }
   } else if (state === "TRANSFORM") {
     if (!burst && now - stateAt > CFG.CHARGE_MS) startBurst(now);
@@ -192,6 +206,15 @@ function onVoice(src) {
   const now = performance.now();
   if (now - lastVoiceAt > 800) log("voice", src);
   lastVoiceAt = now;
+}
+
+// ===== ベルトのボタン（Bluetoothキーボードとしてつながったベルトから、Hキーが届く） =====
+function onBeltButton(src) {
+  const now = performance.now();
+  lastBtnAt = now; btnCount++;
+  log("beltbtn", src);
+  if (mode === "B" && (state === "IDLE" || state === "READY")) trigger(now);  // B：いつ押しても変身
+  else if (mode === "C" && state === "READY") trigger(now);                   // C：構えのあとに押すと変身
 }
 
 // ===== エフェクト（光：金・白） =====
@@ -378,14 +401,17 @@ function updateText(now) {
   const bText = !B ? "手が見えていない" : B.noHip ? "腰が見えていない" : `両手の近さ${m(B.close)} 腰の高さ${m(B.height)} 横の位置${m(B.side)}`;
   const vText = voiceSupported ? (lastTranscript || "-") : "非対応（タップで代用）";
   const aText = lastAlts.length > 1 ? lastAlts.slice(1, 4).map((a, i) => `${i + 2}番目 ${a}`).join(" / ") : "（候補は1つだけ）";
-  hud.textContent = `${VERSION}　状態: ${state}\n構え: ${gText}\n決め: ${bText}\n声: ${vText}\n候補: ${aText}\nFPS: ${fps}`;
+  const btnText = btnCount ? `${btnCount}回（最後は${((now - lastBtnAt) / 1000).toFixed(1)}秒前）` : "まだ押されていない";
+  hud.textContent = `${VERSION}　状態: ${state}\nきっかけ: ${mode}（${MODES[mode]}）\n構え: ${gText}\n決め: ${bText}\n声: ${vText}\n候補: ${aText}\nベルト: ${btnText}\nFPS: ${fps}`;
   const voiceOk = lastVoiceAt > readyAt - 1500;
-  if (!lm) guide.textContent = "腰まで映るように立ってね";
-  else if (state === "IDLE") guide.textContent = "① 片腕を斜め上にまっすぐ伸ばして構えよう";
-  else if (state === "READY") guide.textContent = B && B.noHip ? "腰まで映るように少し下がってね"
-    : `②「変身！」${voiceOk ? "✓" : ""}　③ 両手を腰の横へ${lastBeltAt ? "✓" : ""}`;
-  else if (state === "TRANSFORM") guide.textContent = "";
+  if (state === "TRANSFORM") guide.textContent = "";
   else if (state === "DONE") guide.textContent = "変身完了！";
+  else if (mode === "B") guide.textContent = "ベルトのボタンを押して変身！";
+  else if (!lm) guide.textContent = "腰まで映るように立ってね";
+  else if (state === "IDLE") guide.textContent = "① 片腕を斜め上にまっすぐ伸ばして構えよう";
+  else if (mode === "C") guide.textContent = "② ベルトのボタンを押して変身！";
+  else guide.textContent = B && B.noHip ? "腰まで映るように少し下がってね"
+    : `②「変身！」${voiceOk ? "✓" : ""}　③ 両手を腰の横へ${lastBeltAt ? "✓" : ""}`;
 }
 
 // ===== メインループ =====
@@ -462,6 +488,7 @@ document.getElementById("btnStart").onclick = async () => {
     startVoice();
     document.getElementById("start").style.display = "none";
     log("start", navigator.userAgent);
+    started = true;
     requestAnimationFrame(loop);
   } catch (e) {
     console.error(e);
@@ -469,14 +496,28 @@ document.getElementById("btnStart").onclick = async () => {
   }
 };
 document.getElementById("btnVoice").onclick = () => onVoice("tap");
+const btnMode = document.getElementById("btnMode");
+btnMode.textContent = `きっかけ: ${mode}`;
+btnMode.onclick = () => {
+  mode = { A: "B", B: "C", C: "A" }[mode];
+  btnMode.textContent = `きっかけ: ${mode}`;
+  try { localStorage.setItem("henshinMode", mode); } catch (_) {}
+  guardSince = 0; setState("IDLE"); log("mode", `${mode}:${MODES[mode]}`);
+  btnMode.blur();
+};
+// ベルト（またはPCのキーボード）のHキー
+window.addEventListener("keydown", (e) => {
+  if (!started || e.repeat) return;
+  if (e.code === CFG.BELT_KEY || e.key === "h" || e.key === "H") { e.preventDefault(); onBeltButton(e.code || e.key); }
+});
 document.getElementById("btnSkel").onclick = () => { showSkel = !showSkel; };
 document.getElementById("btnCam").onclick = async () => {
   facingMode = facingMode === "user" ? "environment" : "user";
   try { await startCamera(); log("camera", facingMode); } catch (e) { console.error(e); }
 };
 document.getElementById("btnLog").onclick = () => {
-  const head = "time,ms,type,detail,state\n";
-  const body = logs.map((r) => [r.time, r.ms, r.type, `"${String(r.detail).replace(/"/g, '""')}"`, r.state].join(",")).join("\n");
+  const head = "time,ms,type,detail,state,mode\n";
+  const body = logs.map((r) => [r.time, r.ms, r.type, `"${String(r.detail).replace(/"/g, '""')}"`, r.state, r.mode].join(",")).join("\n");
   const blob = new Blob(["\ufeff" + head + body], { type: "text/csv" });
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob); a.download = `henshin_log_${Date.now()}.csv`; a.click();
