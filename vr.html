@@ -1,0 +1,660 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>変身プロトタイプ VR v0.1</title>
+<!--
+  変身プロトタイプ VR v0.1（Meta Quest・1人称）
+  - Questのブラウザで開き、「変身をはじめる」で没入モード（WebXR）に入る
+  - 部屋の景色（パススルー）の中で、自分の手をハンドトラッキングで読み取る
+  - 構え（片腕を斜め上にまっすぐ伸ばす）→ ベルトのボタンで変身
+  - 変身すると、自分の手に装甲のグローブが重なり、視界にバイザーの表示が出る
+  - ベルトがないときは、構えたあとに「指でつまむ」かコントローラーのトリガーで代用できる
+  ※エフェクト・装甲・効果音はすべてプログラムで作ったオリジナル
+-->
+<style>
+  html, body { margin: 0; height: 100%; background: #12141c; color: #fff;
+    font-family: system-ui, -apple-system, "Hiragino Sans", "Meiryo", sans-serif; }
+  canvas { display: block; }
+  #start { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 16px; padding: 24px; text-align: center; overflow: auto; }
+  #start h1 { font-size: 26px; margin: 0; }
+  #start p { margin: 0; opacity: .88; font-size: 15px; line-height: 1.8; }
+  .modes { display: flex; gap: 10px; flex-wrap: wrap; justify-content: center; }
+  .modes label { background: rgba(255,255,255,.1); padding: 10px 14px; border-radius: 10px; cursor: pointer; font-size: 15px; }
+  button { font-size: 16px; padding: 12px 18px; border-radius: 10px; border: none; font-weight: 700; cursor: pointer;
+    background: rgba(255,255,255,.18); color: #fff; }
+  #enter { background: #ffcc00; color: #111; font-size: 18px; padding: 14px 24px; }
+  #status { font-size: 14px; color: #ffd75a; }
+  #previewHelp { position: fixed; left: 12px; bottom: 12px; display: none; background: rgba(0,0,0,.6); padding: 10px 14px;
+    border-radius: 10px; font-size: 14px; line-height: 1.7; }
+  a { color: #9fd0ff; }
+</style>
+<script type="importmap">
+{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.186.1/build/three.module.js" } }
+</script>
+</head>
+<body>
+<div id="start">
+  <h1>変身プロトタイプ VR v0.1</h1>
+  <p>Meta Questのブラウザで開いてね。まわりに物がない場所で使ってください。<br>
+     ① 片腕を斜め上にまっすぐ伸ばして「構え」（手先が光る）<br>
+     ② ベルトのボタンを押して変身！（ベルトがないときは、指でつまむ・トリガー）<br>
+     変身したあと、もう一度ボタンを押すと変身解除</p>
+  <div class="modes">
+    <label><input type="radio" name="mode" value="C" checked> きっかけC：構え＋ベルト</label>
+    <label><input type="radio" name="mode" value="B"> きっかけB：ベルトのみ</label>
+  </div>
+  <button id="enter">変身をはじめる（VR）</button>
+  <p id="status">確認中…</p>
+  <button id="preview">パソコンでプレビュー（見た目の確認用）</button>
+  <button id="btnLog" style="display:none">ログ保存</button>
+  <p><a href="./">3人称版（スマホ・PC）はこちら</a></p>
+</div>
+<div id="previewHelp">プレビュー：<b>G</b> 構えの切り替え　<b>H</b> ベルトのボタン　<b>Esc</b> もどる</div>
+
+<script type="module">
+import * as THREE from "three";
+
+const VERSION = "VR v0.1";
+
+// ===== 調整用パラメータ（実機で試しながらここを変える） =====
+const CFG = {
+  GUARD_HOLD_MS: 300,       // 構えをキープする時間
+  GUARD_UP: -0.12,          // 構え：手首の高さが「目の高さ − 0.12m」より上
+  GUARD_FORWARD: 0.20,      // 構え：手首が顔より 0.20m 以上前に出ている
+  GUARD_REACH: 0.38,        // 構え：手首と頭の距離が 0.38m 以上（腕を伸ばしている）
+  GUARD_ACROSS: 0.12,       // 構え：右手なら体の中心より左寄り（左手なら右寄り）まで許す幅（m）
+  READY_TIMEOUT_MS: 10000,  // 構えのあと、この時間内に変身しないと元に戻る
+  CHARGE_MS: 500,           // 光が集まる時間
+  EFFECT_MS: 2600,          // 変身演出の長さ
+  SUIT_FADE_MS: 700,        // 装甲が現れる時間
+  AUTO_RELEASE_MS: 90000,   // 変身したまま、この時間がたつと自動で解除
+  BELT_KEY: "KeyH",         // ベルト（Bluetoothキーボード）が送ってくるキー
+  SHOW_DEBUG: true,         // 視界の左下に、判定の状態を表示する
+};
+const GOLD = new THREE.Color(0xffc846), WHITE = new THREE.Color(0xffffff);
+const MODES = { B: "ベルトのみ", C: "構え＋ベルト" };
+
+// ===== 状態 =====
+let mode = "C", state = "IDLE", stateAt = 0, guardSince = 0, burstDone = false, releaseAt = -1e9;
+let suitLevel = 0, hudLevel = 0, preview = false, previewGuard = false, actx = null, xrSession = null, passthrough = false;
+let lastInput = "-", lastInputAt = 0, G = null, fps = 0, fpsCount = 0, fpsAt = performance.now();
+const logs = [];
+const log = (type, detail = "") => logs.push({ time: new Date().toISOString(), ms: Math.round(performance.now()), type, detail, state, mode });
+function setState(s) { state = s; stateAt = performance.now(); log("state", s); }
+
+// ===== three.js の準備 =====
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.setClearColor(0x000000, 0);           // 背景を透明にして、パススルー（部屋の景色）を見せる
+renderer.xr.enabled = true;
+renderer.xr.setReferenceSpaceType("local-floor");
+renderer.domElement.style.display = "none";
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.01, 50);
+camera.position.set(0, 1.6, 0);
+scene.add(camera);                             // 視界に固定する表示（バイザーなど）をカメラの子にするため
+scene.add(new THREE.HemisphereLight(0xffffff, 0x444455, 1.4));
+const keyLight = new THREE.DirectionalLight(0xffffff, 1.6);
+keyLight.position.set(0.3, 1, 0.5);
+camera.add(keyLight);                          // 自分の目線から照らす
+const grid = new THREE.GridHelper(6, 24, 0x445066, 0x2a3040);
+grid.visible = false;                          // パススルーがないとき（VRモード・プレビュー）だけ床を出す
+scene.add(grid);
+
+window.addEventListener("resize", () => {
+  if (renderer.xr.isPresenting) return;
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+// ===== 頭の位置と向き（手の位置を「自分から見た位置」に直すため） =====
+const headPos = new THREE.Vector3(), headQuat = new THREE.Quaternion(), headInv = new THREE.Quaternion(), _s = new THREE.Vector3();
+function readHead() { camera.updateMatrixWorld(); camera.matrixWorld.decompose(headPos, headQuat, _s); headInv.copy(headQuat).invert(); }
+const toHeadLocal = (p, out = new THREE.Vector3()) => out.copy(p).sub(headPos).applyQuaternion(headInv);
+const fromHeadLocal = (x, y, z, out = new THREE.Vector3()) => out.set(x, y, z).applyQuaternion(headQuat).add(headPos);
+
+// ===== 手とコントローラー =====
+// WebXRの手の関節（25か所）のうち、装甲に使う指の並び
+const CHAINS = [
+  ["thumb-metacarpal", "thumb-phalanx-proximal", "thumb-phalanx-distal", "thumb-tip"],
+  ["index-finger-phalanx-proximal", "index-finger-phalanx-intermediate", "index-finger-phalanx-distal", "index-finger-tip"],
+  ["middle-finger-phalanx-proximal", "middle-finger-phalanx-intermediate", "middle-finger-phalanx-distal", "middle-finger-tip"],
+  ["ring-finger-phalanx-proximal", "ring-finger-phalanx-intermediate", "ring-finger-phalanx-distal", "ring-finger-tip"],
+  ["pinky-finger-phalanx-proximal", "pinky-finger-phalanx-intermediate", "pinky-finger-phalanx-distal", "pinky-finger-tip"],
+];
+const xrHands = [0, 1].map((i) => {
+  const hand = renderer.xr.getHand(i);
+  hand.userData = { isHand: false, handedness: null };
+  hand.addEventListener("connected", (e) => { hand.userData.isHand = !!e.data.hand; hand.userData.handedness = e.data.handedness; });
+  hand.addEventListener("disconnected", () => { hand.userData.isHand = false; });
+  scene.add(hand);
+  return hand;
+});
+const xrCtrls = [0, 1].map((i) => {
+  const c = renderer.xr.getController(i);
+  c.userData = { src: null };
+  c.addEventListener("connected", (e) => { c.userData.src = e.data; });
+  c.addEventListener("disconnected", () => { c.userData.src = null; });
+  c.addEventListener("selectstart", (e) => {   // 手なら「指でつまむ」、コントローラーなら「トリガー」
+    if (e.data && e.data.hand) onPinch(); else onBelt("trigger");
+  });
+  scene.add(c);
+  return c;
+});
+
+// プレビュー用の「にせの手」：本物の手と同じ形（関節名→位置・向き・太さ）のデータを作る
+function makeFakeHand(wristLocal, handedness, forwardLocal = new THREE.Vector3(0, 0, -1)) {
+  const side = handedness === "right" ? 1 : -1;
+  const F = forwardLocal.clone().normalize();
+  const U = new THREE.Vector3(0, 1, 0).sub(F.clone().multiplyScalar(F.y)).normalize();  // 手の甲の向き（上）
+  const R = new THREE.Vector3().crossVectors(F, U).normalize();                          // 右
+  const W = fromHeadLocal(wristLocal.x, wristLocal.y, wristLocal.z);
+  const q = new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(R, U, F.clone().negate()));
+  const J = {};
+  const put = (name, f, lat, up = 0, r = 0.0095) => {
+    const p = W.clone().addScaledVector(F, f).addScaledVector(R, lat * side).addScaledVector(U, up);
+    J[name] = { position: p, quaternion: q.clone(), visible: true, jointRadius: r };
+  };
+  put("wrist", 0, 0, 0, 0.02);
+  const fingers = [["index-finger", -0.022], ["middle-finger", 0], ["ring-finger", 0.019], ["pinky-finger", 0.036]];
+  const len = { "index-finger": [0.085, 0.040, 0.024, 0.020], "middle-finger": [0.090, 0.045, 0.027, 0.021],
+                "ring-finger": [0.085, 0.042, 0.025, 0.020], "pinky-finger": [0.078, 0.032, 0.020, 0.018] };
+  for (const [f, lat] of fingers) {
+    put(`${f}-metacarpal`, 0.02, lat * 0.7, 0, 0.012);
+    const [a, b, c, d] = len[f];
+    put(`${f}-phalanx-proximal`, a, lat, 0, 0.011);
+    put(`${f}-phalanx-intermediate`, a + b, lat * 1.1, -0.006, 0.0095);
+    put(`${f}-phalanx-distal`, a + b + c, lat * 1.15, -0.014, 0.0085);
+    put(`${f}-tip`, a + b + c + d, lat * 1.2, -0.022, 0.0075);
+  }
+  put("thumb-metacarpal", 0.02, -0.025, -0.008, 0.012);
+  put("thumb-phalanx-proximal", 0.048, -0.045, -0.012, 0.011);
+  put("thumb-phalanx-distal", 0.078, -0.058, -0.014, 0.0095);
+  put("thumb-tip", 0.100, -0.066, -0.016, 0.0085);
+  return J;
+}
+function previewHands() {
+  const right = previewGuard
+    ? makeFakeHand(new THREE.Vector3(-0.10, 0.10, -0.50), "right", new THREE.Vector3(-0.35, 0.45, -1))   // 構え：右手を左上へ
+    : makeFakeHand(new THREE.Vector3(0.12, -0.17, -0.40), "right", new THREE.Vector3(-0.15, 0.1, -1));
+  const left = makeFakeHand(new THREE.Vector3(-0.14, -0.18, -0.42), "left", new THREE.Vector3(0.15, 0.1, -1));
+  return [{ joints: right, handedness: "right", kind: "hand" }, { joints: left, handedness: "left", kind: "hand" }];
+}
+
+// 今見えている手（またはコントローラー）の一覧
+function trackedInputs() {
+  if (preview) return previewHands();
+  const out = [];
+  for (let i = 0; i < 2; i++) {
+    const h = xrHands[i];
+    if (h.userData.isHand && h.joints && h.joints.wrist && h.joints.wrist.visible) {
+      out.push({ joints: h.joints, handedness: h.userData.handedness, kind: "hand" });
+    } else {
+      const c = xrCtrls[i];
+      if (c.userData.src && !c.userData.src.hand && c.visible) {
+        out.push({ wristPos: c.position, handedness: c.userData.src.handedness, kind: "controller", ctrl: c });
+      }
+    }
+  }
+  return out;
+}
+
+// ===== 構えの判定（自分から見た手首の位置で決める） =====
+function checkGuardLocal(L, handedness) {
+  const r = {
+    up: L.y > CFG.GUARD_UP,
+    forward: -L.z > CFG.GUARD_FORWARD,
+    reach: L.length() > CFG.GUARD_REACH,
+    across: handedness === "right" ? L.x < CFG.GUARD_ACROSS : handedness === "left" ? L.x > -CFG.GUARD_ACROSS : true,
+    dist: L.length(),
+  };
+  r.ok = r.up && r.forward && r.reach && r.across;
+  r.score = r.up + r.forward + r.reach + r.across;
+  return r;
+}
+function checkGuard(inputs) {
+  let best = null;
+  for (const inp of inputs) {
+    const p = inp.joints ? inp.joints.wrist.position : inp.wristPos;
+    const r = checkGuardLocal(toHeadLocal(p), inp.handedness);
+    r.which = `${inp.handedness || "?"}-${inp.kind}`;
+    if (!best || (r.ok && !best.ok) || (r.ok === best.ok && r.score > best.score)) best = r;
+  }
+  return best;
+}
+
+// ===== 入力：ベルトのボタン・つまむ =====
+function onBelt(src) {
+  lastInput = src; lastInputAt = performance.now();
+  log("belt", src);
+  if (state === "SUITED") { release(src); return; }               // 変身中にもう一度押すと解除
+  if (mode === "B" && (state === "IDLE" || state === "READY")) trigger(src);
+  else if (mode === "C" && state === "READY") trigger(src);
+}
+function onPinch() {                                               // つまむのは、構えたあとだけベルトの代わりになる
+  lastInput = "pinch"; lastInputAt = performance.now();
+  log("pinch", state);
+  if (mode === "C" && state === "READY") trigger("pinch");
+}
+window.addEventListener("keydown", (e) => {
+  if (e.repeat) return;
+  if (e.code === CFG.BELT_KEY || e.key === "h" || e.key === "H") { e.preventDefault(); onBelt(`key:${e.code || e.key}`); }
+  else if (preview && (e.code === "KeyG" || e.key === "g")) previewGuard = !previewGuard;
+  else if (preview && e.key === "Escape") stopPreview();
+});
+
+// ===== 状態の流れ：IDLE → READY（構え）→ TRANSFORM（変身中）→ SUITED（変身後） =====
+function update(now) {
+  const inputs = trackedInputs();
+  G = inputs.length ? checkGuard(inputs) : null;
+  if (state === "IDLE") {
+    if (mode === "C" && G && G.ok) {
+      if (!guardSince) guardSince = now;
+      if (now - guardSince > CFG.GUARD_HOLD_MS) { log("guard", G.which); setState("READY"); playReady(); }
+    } else guardSince = 0;
+  } else if (state === "READY") {
+    if (now - stateAt > CFG.READY_TIMEOUT_MS) { log("timeout"); guardSince = 0; setState("IDLE"); }
+  } else if (state === "TRANSFORM") {
+    if (!burstDone && now - stateAt > CFG.CHARGE_MS) burst(now);
+    if (now - stateAt > CFG.EFFECT_MS) setState("SUITED");
+  } else if (state === "SUITED") {
+    if (now - stateAt > CFG.AUTO_RELEASE_MS) release("auto");
+  }
+  // 装甲とバイザーの濃さ
+  const t = now - stateAt;
+  if (state === "TRANSFORM") {
+    suitLevel = Math.max(0, Math.min(1, (t - CFG.CHARGE_MS) / CFG.SUIT_FADE_MS));
+    hudLevel = Math.max(0, Math.min(1, (t - CFG.CHARGE_MS - 300) / 600));
+  } else if (state === "SUITED") { suitLevel = 1; hudLevel = 1; }
+  else { suitLevel = Math.max(0, 1 - (now - releaseAt) / 500); hudLevel = Math.min(hudLevel, suitLevel); }
+  return inputs;
+}
+function trigger(src) {
+  setState("TRANSFORM"); burstDone = false;
+  log("transform", src);
+  const c = chargePoint();
+  for (let i = 0; i < 160; i++) {                                // 光が胸の前に集まる
+    const dir = new THREE.Vector3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).normalize();
+    spawn({ kind: "in", from: c.clone().addScaledVector(dir, 0.5 + Math.random() * 0.5), to: c.clone(), max: CFG.CHARGE_MS * (0.75 + Math.random() * 0.25),
+            size: 1, gold: Math.random() < 0.6 });
+  }
+  playHenshinSound();
+}
+function burst(now) {
+  burstDone = true;
+  const c = chargePoint();
+  ring.position.copy(c); ring.userData.at = now;
+  flash.userData.at = now;
+  for (let i = 0; i < 260; i++) {                                // 光がはじける
+    const v = new THREE.Vector3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).normalize().multiplyScalar(0.6 + Math.random() * 2.2);
+    spawn({ kind: "burst", pos: c.clone(), vel: v, max: 600 + Math.random() * 900, size: 1, gold: Math.random() < 0.6 });
+  }
+}
+function release(src) {
+  log("release", src);
+  releaseAt = performance.now(); guardSince = 0;
+  setState("IDLE");
+  playReleaseSound();
+}
+const chargePoint = () => fromHeadLocal(0, -0.32, -0.45);         // 胸の前（目線の少し下）
+
+// ===== 光の粒（パーティクル） =====
+const MAXP = 900;
+const pGeo = new THREE.BufferGeometry();
+const pPos = new Float32Array(MAXP * 3), pCol = new Float32Array(MAXP * 3);
+pGeo.setAttribute("position", new THREE.BufferAttribute(pPos, 3));
+pGeo.setAttribute("color", new THREE.BufferAttribute(pCol, 3));
+const dotTex = (() => {                                          // 丸くぼやけた光の粒の形
+  const cv = document.createElement("canvas"); cv.width = cv.height = 64;
+  const cx = cv.getContext("2d"), g = cx.createRadialGradient(32, 32, 0, 32, 32, 32);
+  g.addColorStop(0, "rgba(255,255,255,1)"); g.addColorStop(0.35, "rgba(255,255,255,0.7)"); g.addColorStop(1, "rgba(255,255,255,0)");
+  cx.fillStyle = g; cx.fillRect(0, 0, 64, 64);
+  return new THREE.CanvasTexture(cv);
+})();
+const points = new THREE.Points(pGeo, new THREE.PointsMaterial({ size: 0.018, map: dotTex, vertexColors: true, transparent: true,
+  blending: THREE.AdditiveBlending, depthWrite: false }));
+points.frustumCulled = false;
+scene.add(points);
+const parts = [];
+function spawn(p) { p.life = 0; if (p.kind !== "in") p.pos = p.pos.clone(); parts.push(p); if (parts.length > MAXP) parts.shift(); }
+function spark(pos, up = 1) {
+  spawn({ kind: "spark", pos, vel: new THREE.Vector3((Math.random() - 0.5) * 0.06, (0.05 + Math.random() * 0.12) * up, (Math.random() - 0.5) * 0.06),
+          max: 500 + Math.random() * 600, size: 1, gold: Math.random() < 0.6, ph: Math.random() * 6 });
+}
+function updateParticles(dt) {
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const p = parts[i];
+    p.life += dt;
+    if (p.life >= p.max) { parts.splice(i, 1); continue; }
+    if (p.kind === "in") { const k = p.life / p.max; p.pos = p.from.clone().lerp(p.to, k * k); }
+    else { p.pos.addScaledVector(p.vel, dt / 1000); p.vel.multiplyScalar(p.kind === "burst" ? 0.97 : 0.995); }
+  }
+  for (let i = 0; i < MAXP; i++) {
+    const p = parts[i];
+    if (!p) { pCol[i * 3] = pCol[i * 3 + 1] = pCol[i * 3 + 2] = 0; continue; }   // 使っていない粒は黒＝見えない
+    pPos[i * 3] = p.pos.x; pPos[i * 3 + 1] = p.pos.y; pPos[i * 3 + 2] = p.pos.z;
+    let a = p.kind === "in" ? 0.4 + 0.6 * (p.life / p.max) : 1 - p.life / p.max;
+    if (p.kind === "spark") a *= 0.55 + 0.45 * Math.sin(p.life / 45 + p.ph);
+    const c = p.gold ? GOLD : WHITE;
+    pCol[i * 3] = c.r * a; pCol[i * 3 + 1] = c.g * a; pCol[i * 3 + 2] = c.b * a;
+  }
+  pGeo.attributes.position.needsUpdate = true; pGeo.attributes.color.needsUpdate = true;
+}
+
+// ===== はじける輪・フラッシュ =====
+const ring = new THREE.Mesh(new THREE.TorusGeometry(1, 0.012, 8, 64),
+  new THREE.MeshBasicMaterial({ color: GOLD, transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false }));
+ring.userData.at = -1e9; scene.add(ring);
+const flash = new THREE.Mesh(new THREE.SphereGeometry(0.3, 16, 12),
+  new THREE.MeshBasicMaterial({ color: 0xfff3d6, side: THREE.BackSide, transparent: true, opacity: 0, depthTest: false, depthWrite: false }));
+flash.renderOrder = 2000; flash.userData.at = -1e9; camera.add(flash);
+function updateRingFlash(now) {
+  const tr = (now - ring.userData.at) / 700;
+  ring.visible = tr >= 0 && tr < 1;
+  if (ring.visible) { ring.scale.setScalar(0.05 + 1.4 * tr); ring.material.opacity = 1 - tr; ring.lookAt(headPos); }
+  const tf = (now - flash.userData.at) / 380;
+  flash.visible = tf >= 0 && tf < 1;
+  if (flash.visible) flash.material.opacity = 0.9 * (1 - tf);
+}
+
+// ===== 装甲のグローブ（手の関節に合わせてパーツを重ねる） =====
+const Y = new THREE.Vector3(0, 1, 0);
+const matWhite = new THREE.MeshStandardMaterial({ color: 0xf2f3f6, metalness: 0.45, roughness: 0.35, emissive: 0x15151a, transparent: true });
+const matGold = new THREE.MeshStandardMaterial({ color: 0xd8a62a, metalness: 0.85, roughness: 0.25, emissive: 0x3d2a00, transparent: true });
+const matGlow = new THREE.MeshBasicMaterial({ color: 0xffd75a, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false });
+const cylGeo = new THREE.CylinderGeometry(1, 1, 1, 10), sphGeo = new THREE.SphereGeometry(1, 12, 10);
+const gauntGeo = new THREE.CylinderGeometry(1, 1.18, 1, 14);
+function makeArmor() {
+  const g = new THREE.Group(); g.visible = false; scene.add(g);
+  const segs = [];
+  for (const chain of CHAINS) for (let k = 0; k < chain.length - 1; k++) {
+    const m = new THREE.Mesh(cylGeo, k === chain.length - 2 ? matGold : matWhite); g.add(m);
+    segs.push({ a: chain[k], b: chain[k + 1], m });
+  }
+  const studs = CHAINS.slice(1).map((c) => { const m = new THREE.Mesh(sphGeo, matGlow); g.add(m); return { j: c[0], m }; });
+  const plate = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), matWhite); g.add(plate);
+  const gem = new THREE.Mesh(sphGeo, matGlow); g.add(gem);
+  const gaunt = new THREE.Mesh(gauntGeo, matWhite); g.add(gaunt);
+  const band = new THREE.Mesh(new THREE.TorusGeometry(0.04, 0.007, 8, 32), matGold); g.add(band);
+  return { g, segs, studs, plate, gem, gaunt, band };
+}
+const armors = [makeArmor(), makeArmor()];
+const _a = new THREE.Vector3(), _b = new THREE.Vector3(), _d = new THREE.Vector3(), _m = new THREE.Matrix4();
+function placeSegment(mesh, pa, pb, radius) {
+  _d.subVectors(pb, pa); const len = _d.length();
+  if (len < 1e-4) { mesh.visible = false; return; }
+  mesh.visible = true;
+  mesh.position.addVectors(pa, pb).multiplyScalar(0.5);
+  mesh.quaternion.setFromUnitVectors(Y, _d.divideScalar(len));
+  mesh.scale.set(radius, len, radius);
+}
+function updateArmor(armor, J, level, now) {
+  if (!J || level <= 0) { armor.g.visible = false; return; }
+  armor.g.visible = true;
+  const grow = 0.55 + 0.45 * level;
+  for (const s of armor.segs) {
+    const A = J[s.a], B = J[s.b];
+    if (!A || !B || !A.visible || !B.visible) { s.m.visible = false; continue; }
+    const r = ((A.jointRadius || 0.01) + (B.jointRadius || 0.01)) * 0.5 * 1.35 * grow;
+    placeSegment(s.m, A.position, B.position, r);
+  }
+  const pulse = 0.75 + 0.25 * Math.sin(now / 180);
+  for (const st of armor.studs) {
+    const P = J[st.j]; if (!P || !P.visible) { st.m.visible = false; continue; }
+    st.m.visible = true; st.m.position.copy(P.position); st.m.scale.setScalar((P.jointRadius || 0.01) * 0.9 * grow * pulse);
+  }
+  // 手の甲のプレート：手首→中指の付け根の向きと、人さし指⇔小指の向きから、手の面を求める
+  const W = J.wrist, M = J["middle-finger-phalanx-proximal"], I = J["index-finger-phalanx-proximal"], P5 = J["pinky-finger-phalanx-proximal"];
+  const MC = J["middle-finger-metacarpal"] || M;
+  if (W && M && I && P5 && W.visible && M.visible) {
+    const F = _a.subVectors(M.position, W.position); const handLen = F.length(); F.normalize();
+    const L = _b.subVectors(I.position, P5.position).normalize();
+    const N = new THREE.Vector3().crossVectors(F, L).normalize();
+    L.crossVectors(N, F).normalize();
+    armor.plate.visible = true;
+    armor.plate.position.addVectors(W.position, M.position).multiplyScalar(0.5);
+    armor.plate.quaternion.setFromRotationMatrix(_m.makeBasis(L, N, F));
+    armor.plate.scale.set(0.075 * grow, 0.02 * grow, handLen * 0.95);
+    armor.gem.visible = true; armor.gem.position.copy(armor.plate.position).addScaledVector(N, 0.012);
+    armor.gem.scale.setScalar(0.009 * grow * pulse);
+    // 腕の装甲（手首からひじの方向へ）
+    const back = new THREE.Vector3().subVectors(W.position, MC.position).normalize();
+    armor.gaunt.visible = true;
+    armor.gaunt.position.copy(W.position).addScaledVector(back, 0.055);
+    armor.gaunt.quaternion.setFromUnitVectors(Y, back);
+    armor.gaunt.scale.set(0.032 * grow, 0.10, 0.032 * grow);
+    armor.band.visible = true;
+    armor.band.position.copy(W.position).addScaledVector(back, 0.005);
+    armor.band.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), back);
+    armor.band.scale.setScalar(grow);
+  } else { armor.plate.visible = armor.gem.visible = armor.gaunt.visible = armor.band.visible = false; }
+}
+// 部屋の景色が見えないとき（プレビュー・VRモード）は、変身前の手を光の点で見せる
+const ghostMat = new THREE.MeshBasicMaterial({ color: 0x9fd0ff, transparent: true, opacity: 0.8, depthWrite: false });
+const ghosts = [0, 1].map(() => { const g = new THREE.Group(); g.userData.dots = {}; scene.add(g); return g; });
+function updateGhost(g, J, level) {
+  g.visible = !!J && !passthrough && level < 1;
+  if (!g.visible) return;
+  ghostMat.opacity = 0.8 * (1 - level);
+  for (const name in J) {
+    const j = J[name];
+    let d = g.userData.dots[name];
+    if (!d) { d = new THREE.Mesh(sphGeo, ghostMat); g.add(d); g.userData.dots[name] = d; }
+    d.visible = j.visible; d.position.copy(j.position); d.scale.setScalar((j.jointRadius || 0.01) * 0.7);
+  }
+}
+// コントローラーを持っているときは、コントローラーに腕の装甲だけ付ける
+const ctrlGaunts = xrCtrls.map((c) => {
+  const m = new THREE.Mesh(gauntGeo, matWhite); m.rotation.x = Math.PI / 2; m.position.set(0, 0, 0.09);
+  m.scale.set(0.038, 0.15, 0.038); m.visible = false; c.add(m); return m;
+});
+function updateMaterials(level, now) {
+  const glowBoost = state === "TRANSFORM" ? 1.5 * (1 - level) : 0;     // 現れる瞬間だけ強く光る
+  matWhite.opacity = matGold.opacity = level;
+  matWhite.emissive.setRGB(0.08 + glowBoost, 0.08 + glowBoost * 0.8, 0.1 + glowBoost * 0.4);
+  matGold.emissive.setRGB(0.24 + glowBoost, 0.16 + glowBoost * 0.7, glowBoost * 0.2);
+  matGlow.opacity = level * (0.75 + 0.25 * Math.sin(now / 160));
+}
+
+// ===== バイザー（ヘルメットの内側から見たような表示：視界に固定） =====
+const visor = new THREE.Group(); camera.add(visor);
+function hudMat(color, opacity = 1) {
+  return new THREE.MeshBasicMaterial({ color, transparent: true, opacity, depthTest: false, depthWrite: false, blending: THREE.AdditiveBlending });
+}
+const hudMats = [];
+function hudPlane(w, h, x, y, z, mat) {
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), mat); m.position.set(x, y, z); m.renderOrder = 1500;
+  visor.add(m); if (!hudMats.includes(mat)) hudMats.push(mat); return m;
+}
+{ // 視界のふちの、金色のぼかし
+  const cv = document.createElement("canvas"); cv.width = 512; cv.height = 320;
+  const cx = cv.getContext("2d");
+  const grd = cx.createRadialGradient(256, 160, 90, 256, 160, 300);
+  grd.addColorStop(0, "rgba(255,200,70,0)"); grd.addColorStop(0.65, "rgba(255,200,70,0.05)"); grd.addColorStop(1, "rgba(255,200,70,0.45)");
+  cx.fillStyle = grd; cx.fillRect(0, 0, 512, 320);
+  const tex = new THREE.CanvasTexture(cv); tex.colorSpace = THREE.SRGBColorSpace;
+  const mat = new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthTest: false, depthWrite: false, blending: THREE.AdditiveBlending });
+  hudPlane(1.7, 1.06, 0, 0, -0.55, mat);
+}
+const bracketMat = hudMat(0xffc846);
+for (const [sx, sy] of [[-1, 1], [1, 1], [-1, -1], [1, -1]]) {      // 四すみのかぎかっこ
+  const x = 0.30 * sx, y = 0.17 * sy;
+  hudPlane(0.07, 0.005, x - 0.035 * sx, y, -0.6, bracketMat);
+  hudPlane(0.005, 0.05, x, y - 0.025 * sy, -0.6, bracketMat);
+}
+const gaugeBg = hudPlane(0.3, 0.008, 0, -0.235, -0.6, hudMat(0x5a4a20, 0.6));
+const gauge = hudPlane(0.3, 0.008, 0, -0.235, -0.6, hudMat(0xffd75a));
+// 文字のパネル（キャンバスに文字を書いて貼る）
+function makePanel(w, h, pxW, pxH, x, y, z, parent = camera) {
+  const cv = document.createElement("canvas"); cv.width = pxW; cv.height = pxH;
+  const cx = cv.getContext("2d");
+  const tex = new THREE.CanvasTexture(cv); tex.colorSpace = THREE.SRGBColorSpace;
+  const mat = new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthTest: false, depthWrite: false });
+  const mesh = new THREE.Mesh(new THREE.PlaneGeometry(w, h), mat);
+  mesh.position.set(x, y, z); mesh.renderOrder = 1600; parent.add(mesh);
+  let last = "";
+  function draw(lines, { bg = true, size = 36, color = "#ffffff", align = "center" } = {}) {
+    const key = JSON.stringify([lines, bg, size, color, align]);
+    if (key === last) return; last = key;
+    cx.clearRect(0, 0, pxW, pxH);
+    if (lines.length && bg) { cx.fillStyle = "rgba(0,0,0,0.55)"; cx.beginPath(); cx.roundRect(4, 4, pxW - 8, pxH - 8, 24); cx.fill(); }
+    cx.fillStyle = color; cx.textAlign = align; cx.textBaseline = "middle";
+    cx.font = `bold ${size}px system-ui, "Hiragino Sans", "Noto Sans JP", "Meiryo", sans-serif`;
+    const lh = size * 1.35, top = pxH / 2 - (lines.length - 1) * lh / 2;
+    lines.forEach((t, i) => {
+      if (typeof t === "object") { cx.font = `bold ${t.size || size}px system-ui, "Hiragino Sans", "Noto Sans JP", sans-serif`; cx.fillStyle = t.color || color; t = t.text; }
+      else { cx.font = `bold ${size}px system-ui, "Hiragino Sans", "Noto Sans JP", sans-serif`; cx.fillStyle = color; }
+      cx.fillText(t, align === "left" ? 28 : pxW / 2, top + i * lh);
+    });
+    tex.needsUpdate = true;
+  }
+  return { mesh, draw };
+}
+const titlePanel = makePanel(0.36, 0.06, 720, 120, 0, 0.215, -0.6, visor);
+titlePanel.mesh.material.blending = THREE.AdditiveBlending;
+titlePanel.draw([{ text: "SUIT ONLINE ｜ 変身完了", size: 52, color: "#ffd75a" }], { bg: false });
+const guide = makePanel(0.56, 0.11, 1120, 220, 0, -0.12, -0.75);
+const debug = makePanel(0.30, 0.20, 720, 480, -0.40, -0.02, -0.80);
+function updateVisor(now, level) {
+  visor.visible = level > 0;
+  const s = 1 + 0.25 * (1 - level);
+  visor.scale.set(s, s, 1);
+  for (const m of hudMats) m.opacity = (m === gaugeBg.material ? 0.6 : 1) * level;
+  titlePanel.mesh.material.opacity = level;
+  gauge.scale.x = Math.max(0.001, level * (0.92 + 0.08 * Math.sin(now / 300)));
+  gauge.position.x = -0.15 * (1 - gauge.scale.x);
+}
+function updateTexts(inputs, now) {
+  const tracked = inputs.filter((i) => i.kind === "hand").length, ctrls = inputs.filter((i) => i.kind === "controller").length;
+  let lines;
+  if (state === "TRANSFORM") lines = [];
+  else if (state === "SUITED") lines = ["変身完了！", { text: "もう一度ベルトのボタンで変身解除", size: 34 }];
+  else if (mode === "B") lines = ["ベルトのボタンを押して変身！", { text: "（ベルトがないとき：トリガー）", size: 32 }];
+  else if (state === "READY") lines = ["② ベルトのボタンを押して変身！", { text: "（ベルトがないとき：指でつまむ・トリガー）", size: 32 }];
+  else if (!inputs.length) lines = ["手を前にかざしてね"];
+  else lines = ["① 片腕を斜め上にまっすぐ伸ばして構えよう"];
+  guide.draw(lines, { size: 44 });
+  if (!CFG.SHOW_DEBUG) { debug.mesh.visible = false; return; }
+  debug.mesh.visible = state !== "TRANSFORM";
+  const o = (b) => (b ? "○" : "×");
+  const g = G ? `高さ${o(G.up)} 前${o(G.forward)} 伸び${o(G.reach)} 斜め${o(G.across)}（${G.dist.toFixed(2)}m）` : "手が見えていない";
+  const ago = lastInputAt ? `${((now - lastInputAt) / 1000).toFixed(1)}秒前` : "";
+  debug.draw([`${VERSION}　状態: ${state}`, `きっかけ: ${mode}（${MODES[mode]}）`, `手: ${tracked}　コントローラー: ${ctrls}`,
+    `構え: ${g}`, `入力: ${lastInput} ${ago}`, `FPS: ${fps}`], { size: 30, align: "left" });
+}
+
+// ===== 効果音（WebAudioで合成したオリジナル音） =====
+function tone(type, f0, f1, t0, dur, vol) {
+  if (!actx) return;
+  const t = actx.currentTime + t0, o = actx.createOscillator(), g = actx.createGain();
+  o.type = type; o.frequency.setValueAtTime(f0, t); if (f1) o.frequency.exponentialRampToValueAtTime(f1, t + dur);
+  g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + 0.02); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  o.connect(g).connect(actx.destination); o.start(t); o.stop(t + dur + 0.05);
+}
+const playReady = () => { tone("sine", 660, 0, 0, 0.18, 0.08); tone("sine", 990, 0, 0.09, 0.25, 0.06); };
+function playHenshinSound() {
+  const ch = CFG.CHARGE_MS / 1000;
+  tone("sine", 300, 1400, 0, ch, 0.15);
+  [880, 1318.5, 1760, 2637].forEach((f, i) => tone("sine", f, 0, ch, 1.6 + i * 0.2, 0.12 / (i + 1) + 0.04));
+  tone("triangle", 120, 45, ch, 0.7, 0.4);
+}
+const playReleaseSound = () => { tone("sine", 1200, 300, 0, 0.6, 0.1); };
+
+// ===== メインループ =====
+let lastT = performance.now();
+renderer.setAnimationLoop(() => {
+  const now = performance.now(), dt = Math.min(50, now - lastT); lastT = now;
+  fpsCount++; if (now - fpsAt > 1000) { fps = fpsCount; fpsCount = 0; fpsAt = now; }
+  readHead();
+  const inputs = update(now);
+  // 構えたら手先から光の粒
+  if (state === "READY" || (state === "TRANSFORM" && now - stateAt < CFG.CHARGE_MS)) {
+    for (const inp of inputs) {
+      const tips = inp.joints ? ["index-finger-tip", "middle-finger-tip", "thumb-tip"].map((n) => inp.joints[n]).filter((j) => j && j.visible).map((j) => j.position) : [inp.wristPos];
+      for (const p of tips) if (Math.random() < 0.35) spark(p.clone(), 0.6);
+    }
+  }
+  // 変身後は、装甲から光の粒がときどき立ちのぼる
+  if (state === "SUITED" && Math.random() < 0.25) {
+    const withJ = inputs.filter((i) => i.joints);
+    if (withJ.length) { const J = withJ[Math.floor(Math.random() * withJ.length)].joints; const names = Object.keys(J); const j = J[names[Math.floor(Math.random() * names.length)]]; if (j.visible) spark(j.position.clone()); }
+  }
+  const handInputs = inputs.filter((i) => i.joints);
+  armors.forEach((a, i) => updateArmor(a, handInputs[i] ? handInputs[i].joints : null, suitLevel, now));
+  ghosts.forEach((g, i) => updateGhost(g, handInputs[i] ? handInputs[i].joints : null, suitLevel));
+  xrCtrls.forEach((c, i) => { ctrlGaunts[i].visible = suitLevel > 0 && !!c.userData.src && !c.userData.src.hand; });
+  updateMaterials(suitLevel, now);
+  updateParticles(dt);
+  updateRingFlash(now);
+  updateVisor(now, hudLevel);
+  updateTexts(inputs, now);
+  renderer.render(scene, camera);
+});
+
+// ===== 開始画面 =====
+const startEl = document.getElementById("start"), statusEl = document.getElementById("status");
+const btnLog = document.getElementById("btnLog"), helpEl = document.getElementById("previewHelp");
+const readMode = () => { mode = document.querySelector('input[name="mode"]:checked').value; log("mode", `${mode}:${MODES[mode]}`); };
+function resetState() { state = "IDLE"; stateAt = performance.now(); guardSince = 0; suitLevel = hudLevel = 0; releaseAt = -1e9; parts.length = 0; }
+let arSupported = false, vrSupported = false;
+(async () => {
+  if (!navigator.xr) { statusEl.textContent = "このブラウザはVR（WebXR）に対応していません。Meta Questのブラウザで開いてください。"; return; }
+  try { arSupported = await navigator.xr.isSessionSupported("immersive-ar"); } catch (_) {}
+  try { vrSupported = await navigator.xr.isSessionSupported("immersive-vr"); } catch (_) {}
+  statusEl.textContent = arSupported ? "準備OK：部屋の景色が見えるモードで始めます"
+    : vrSupported ? "部屋の景色は見えないモード（VR）で始めます" : "このブラウザはVR（WebXR）に対応していません。Meta Questのブラウザで開いてください。";
+})();
+document.getElementById("enter").onclick = async () => {
+  readMode(); resetState();
+  try { actx = actx || new (window.AudioContext || window.webkitAudioContext)(); await actx.resume(); } catch (_) {}
+  if (!navigator.xr || (!arSupported && !vrSupported)) { statusEl.textContent = "VRに対応したブラウザ（Meta Questのブラウザ）で開いてください。"; return; }
+  const init = { optionalFeatures: ["local-floor", "hand-tracking"] };
+  try {
+    xrSession = await navigator.xr.requestSession(arSupported ? "immersive-ar" : "immersive-vr", init);
+  } catch (e) {
+    statusEl.textContent = "始められませんでした: " + e.message; return;
+  }
+  passthrough = arSupported;
+  grid.visible = !passthrough;
+  scene.background = passthrough ? null : new THREE.Color(0x10131a);
+  log("start", `${passthrough ? "immersive-ar" : "immersive-vr"} ${navigator.userAgent}`);
+  xrSession.addEventListener("end", () => {
+    log("end"); xrSession = null; resetState();
+    startEl.style.display = "flex"; btnLog.style.display = "inline-block";
+    statusEl.textContent = "VRを終了しました。もう一度始めるか、ログを保存できます。";
+  });
+  await renderer.xr.setSession(xrSession);
+  startEl.style.display = "none";
+};
+function startPreview() {
+  readMode(); resetState(); preview = true; previewGuard = false; passthrough = false;
+  try { actx = actx || new (window.AudioContext || window.webkitAudioContext)(); actx.resume(); } catch (_) {}
+  grid.visible = true; scene.background = new THREE.Color(0x10131a);
+  camera.position.set(0, 1.6, 0); camera.rotation.set(0, 0, 0);
+  renderer.domElement.style.display = "block"; startEl.style.display = "none"; helpEl.style.display = "block";
+  log("preview");
+}
+function stopPreview() {
+  preview = false; resetState(); renderer.domElement.style.display = "none"; helpEl.style.display = "none";
+  startEl.style.display = "flex"; btnLog.style.display = "inline-block";
+}
+document.getElementById("preview").onclick = startPreview;
+btnLog.onclick = () => {
+  const head = "time,ms,type,detail,state,mode\n";
+  const body = logs.map((r) => [r.time, r.ms, r.type, `"${String(r.detail).replace(/"/g, '""')}"`, r.state, r.mode].join(",")).join("\n");
+  const blob = new Blob(["﻿" + head + body], { type: "text/csv" });
+  const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = `henshin_vr_log_${Date.now()}.csv`; a.click();
+};
+// テスト用（ふだんは使わない）
+window.__vr = { checkGuardLocal, makeFakeHand, CFG, get state() { return state; }, get suitLevel() { return suitLevel; },
+  onBelt, startPreview, setGuard: (v) => { previewGuard = v; } };
+if (new URLSearchParams(location.search).has("preview")) startPreview();
+</script>
+</body>
+</html>
